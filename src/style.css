@@ -345,3 +345,31 @@ select.binput.small { width: auto; margin: 0; padding: 6px 8px; }
 .xreasons li { margin: 2px 0; }
 .xbetter { color: var(--accent); }
 .xcompare { font-weight: 650; border-top: 1px solid var(--line); padding-top: 6px; }
+
+/* Openings trainer */
+body.mode-train .play-only { display: none; }
+.opbar { justify-content: space-between; align-items: center; margin-top: 10px; }
+.opbar .chips button.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.seg3.small button { padding: 6px 12px; font-size: 13px; }
+.tset { margin-top: 10px; align-items: center; }
+.tselect { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 4px 6px; font: inherit; font-size: 13px; }
+.famgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+.famcard { text-align: left; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px; display: flex; flex-direction: column; gap: 4px; color: var(--text); font: inherit; cursor: pointer; }
+.famcard:hover, .famrow:hover { border-color: var(--accent); }
+.famcard small, .famrow small { color: var(--muted); font-size: 12px; }
+.famcard small.mono { overflow-wrap: anywhere; }
+.minibwrap { width: 100%; aspect-ratio: 1 / 1; margin-bottom: 4px; pointer-events: none; }
+.minib { width: 100%; height: 100%; }
+.famlist { display: flex; flex-direction: column; gap: 6px; }
+.famrow { text-align: left; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--text); font: inherit; cursor: pointer; }
+.varrow { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+.varmain { flex: 1; min-width: 0; text-align: left; background: var(--bg2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; color: var(--text); font: inherit; cursor: pointer; }
+.varmain:hover { border-color: var(--accent); }
+.varmain small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.varrow.rand .varmain { border-color: rgba(127,176,105,.55); background: rgba(127,176,105,.08); }
+.tres { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0; }
+.tchip { font-size: 12px; font-family: ui-monospace, Menlo, monospace; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); }
+.tchip.ok { color: var(--accent); border-color: rgba(127,176,105,.5); }
+.tchip.miss { color: var(--bad); border-color: rgba(224,103,90,.5); }
+.tchip.new { color: var(--info); border-color: rgba(106,167,224,.5); }
+@media (max-width: 520px) { .famgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; } .famcard { padding: 8px; } }

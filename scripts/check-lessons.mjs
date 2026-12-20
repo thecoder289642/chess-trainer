@@ -1,6 +1,7 @@
 import { Chess } from 'chess.js';
 import { LESSONS } from '../src/lessons.js';
 import { CATALOG, WHITE_DEFENSES, TAG_GROUPS } from '../src/catalog.js';
+import { FAMILIES, GROUPS } from '../src/families.js';
 let ok = true;
 for (const o of LESSONS) {
   const userMove = new Map();
@@ -29,4 +30,16 @@ for (const e of [...CATALOG, ...WHITE_DEFENSES]) {
   for (const t of e.tags || []) if (!tags.has(t)) { console.log('UNKNOWN tag', e.name, t); ok = false; }
 }
 console.log('catalog', CATALOG.length, 'openings,', WHITE_DEFENSES.length, 'defences checked');
+// Openings trainer families: legal moves, variations start from the family base, real course ids
+const groups = new Set(GROUPS.map((g) => g.key));
+for (const f of FAMILIES) {
+  if (!groups.has(f.group)) { console.log('UNKNOWN group', f.id, f.group); ok = false; }
+  for (const v of [{ name: 'base', moves: f.moves }, ...f.vars]) {
+    const c = new Chess();
+    for (const m of v.moves.split(' ')) { let r; try { r = c.move(m); } catch { console.log('ILLEGAL family', f.id, v.name, m); ok = false; break; } if (r.san !== m) console.log('SAN differs', f.id, m, r.san); }
+    if (v.course && !ids.has(v.course)) { console.log('UNKNOWN course', f.id, v.name, v.course); ok = false; }
+    if (!v.moves.startsWith(f.moves) && !(f.id === 'pirc' && v.moves.startsWith('e4 g6'))) { console.log('NOT FROM BASE', f.id, v.name); ok = false; }
+  }
+}
+console.log('families', FAMILIES.length, 'with', FAMILIES.reduce((s, f) => s + f.vars.length, 0), 'variations checked');
 console.log(ok ? 'ALL OK' : 'PROBLEMS');

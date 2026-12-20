@@ -6,6 +6,7 @@ import { Engine } from './engine.js';
 import { LESSONS } from './lessons.js';
 import { classify, explainMove, findMoves, winPct } from './explain.js';
 import { CATALOG, TAG_GROUPS, WHITE_DEFENSES } from './catalog.js';
+import { FAMILIES, GROUPS } from './families.js';
 import { emptyDoc, findOrCreateGist, mergeDocs, readGist, writeGist } from './sync.js';
 import { buildTrees, fetchChessCom, fetchLichess, gamesFromPgnText, guessPgnPlayer } from './games.js';
 
@@ -13,7 +14,7 @@ import { buildTrees, fetchChessCom, fetchLichess, gamesFromPgnText, guessPgnPlay
 const DEFAULTS = {
   source: 'lichess', ratings: [1200, 1400, 1600], speeds: ['blitz', 'rapid', 'classical'],
   token: '', engineElo: 1500, engineAfterBook: true, flagMoves: true, hideStatsMyTurn: false, showEval: false, mode: 'overview', chesscomUser: '', lichessUser: '',
-  colorPref: 'white', sound: true, coach: true, syncToken: '', syncGist: '',
+  colorPref: 'white', sound: true, coach: true, syncToken: '', syncGist: '', trainMoves: 10, trainOpp: 'mix',
 };
 const store = {
   get(k, d) { try { const v = localStorage.getItem('ot.' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
@@ -21,7 +22,7 @@ const store = {
 };
 const S = Object.assign({}, DEFAULTS, store.get('settings', {}));
 // Settings that follow you between devices (never tokens or keys).
-const SYNCED_SETTINGS = ['source', 'ratings', 'speeds', 'engineElo', 'engineAfterBook', 'flagMoves', 'hideStatsMyTurn', 'showEval', 'chesscomUser', 'lichessUser', 'colorPref', 'sound', 'coach'];
+const SYNCED_SETTINGS = ['source', 'ratings', 'speeds', 'engineElo', 'engineAfterBook', 'flagMoves', 'hideStatsMyTurn', 'showEval', 'chesscomUser', 'lichessUser', 'colorPref', 'sound', 'coach', 'trainMoves', 'trainOpp'];
 const syncedSettings = () => Object.fromEntries(SYNCED_SETTINGS.map((k) => [k, S[k]]));
 let syncApplying = false;
 const saveSettings = () => {
@@ -76,6 +77,12 @@ let repTree = store.get('repTree', null);
 let repInfo = store.get('repInfo', null);
 let customCourses = store.get('customCourses', []);
 let deletedCourses = store.get('deletedCourses', {});
+let opView = { fam: null, side: null, layout: store.get('opLayout', 'grid'), q: '', group: 'all', catalogOpen: false };
+let tr = null; // { f, side, vi, name, prefix[], fast, gen, results[], book, thinking, showArrow, wrongHere, hinted, msg, done, end, limit, opp }
+let trainBook = store.get('trainBook', {}); // `${side}|${fenKey}` -> { san, why, games }
+let trainSeen = store.get('trainSeen', {}); // `${side}|${fenKey}|${san}` -> times played correctly
+let trainProg = store.get('trainProg', {}); // `${famId}|${side}|${vi}` -> { runs, clean, last, best }
+let trainMiss = store.get('trainMiss', []); // [{ fam, side, moves[], san, t }]
 const courses = () => [...LESSONS, ...customCourses];
 const courseById = (id) => courses().find((x) => x.id === id);
 
@@ -240,6 +247,7 @@ function playMove(move, by) {
 
 async function onUserBoardMove(orig, dest) {
   if (S.mode === 'learn') return learnView.screen === 'build' ? builderMove(orig, dest) : lessonUserMove(orig, dest);
+  if (S.mode === 'openings') return tr ? trainUserMove(orig, dest) : syncBoard();
   const before = game.fen();
   const piece = game.get(orig);
   const promo = piece && piece.type === 'p' && (dest[1] === '8' || dest[1] === '1') ? 'q' : undefined;
@@ -523,10 +531,12 @@ function renderAll() {
   $('#learnPanel').hidden = S.mode !== 'learn';
   $('#overviewPanel').hidden = S.mode !== 'overview';
   $('#openingsPanel').hidden = S.mode !== 'openings';
-  document.body.classList.toggle('mode-overview', S.mode === 'overview' || S.mode === 'openings');
+  $('#openingsPanel').className = S.mode === 'openings' && tr ? 'stack' : 'ovgrid';
+  document.body.classList.toggle('mode-overview', S.mode === 'overview' || (S.mode === 'openings' && !tr));
+  document.body.classList.toggle('mode-train', S.mode === 'openings' && !!tr);
   renderEval();
   if (S.mode === 'overview') { renderOverview(); return; }
-  if (S.mode === 'openings') { renderOpenings(); return; }
+  if (S.mode === 'openings') { if (tr) { renderTrainer(); renderMoves(); } else renderOpenings(); return; }
   if (S.mode === 'learn') { renderLearn(); renderMoves(); return; }
   if (review) { renderReview(); renderMoves(); return; }
   renderStatus(); renderMoves(); renderStats(); renderSourceTabs(); renderStrength(); renderCoach(); renderResult();
@@ -670,7 +680,7 @@ const masteredCount = (o) => o.lines.filter((_, i) => mastered(o, i)).length;
 const saveProgress = () => { store.set('progress', progress); scheduleSync(); };
 
 function setMode(m, initial) {
-  preview = null; busy++; lesson = null; builder = null; review = null; coach = null; hideWarning(); cg.setAutoShapes([]);
+  preview = null; busy++; lesson = null; builder = null; review = null; coach = null; tr = null; hideWarning(); cg.setAutoShapes([]);
   S.mode = m; saveSettings();
   if (m === 'overview' || m === 'openings') { game = new Chess(); moveNotes = []; renderAll(); window.scrollTo(0, 0); return; }
   if (m === 'learn') { learnView = { screen: 'home', id: null }; game = new Chess(); moveNotes = []; userColor = 'white'; syncBoard(); renderAll(); }
@@ -1232,7 +1242,7 @@ function leaveBuilder() {
 
 // Keep playing a position in Play mode: popular Lichess replies, then the engine.
 function playOn(moves, side, name) {
-  S.mode = 'play'; S.colorPref = side; saveSettings();
+  tr = null; S.mode = 'play'; S.colorPref = side; saveSettings();
   busy++; lesson = null; builder = null; cg.setAutoShapes([]);
   newGame({ drill: { name, moves } });
   window.scrollTo(0, 0);
@@ -1979,9 +1989,7 @@ function renderOpeningsList(list) {
       opButtons(e, e.course ? [e.course] : [])));
   }
 }
-function renderOpenings() {
-  const box = $('#openingsPanel');
-  box.innerHTML = '';
+function renderCatalog(box) {
   // defences guide
   if (opFilter.side !== 'black') {
     const guide = el('details', { class: 'card span2 dguide', open: innerWidth > 860 ? '' : null }, el('summary', {}, el('span', { class: 'label' }, 'As White (1.e4): defences you need to know')));
@@ -2014,6 +2022,394 @@ function renderOpenings() {
   const wrap = el('div', { class: 'span2' }, list);
   box.append(wrap);
   renderOpeningsList(list);
+}
+
+
+// ---------- Openings trainer ----------
+// Pick an opening family, a variation (or Random), and a colour. The opponent plays popular moves
+// (Lichess players at your rating, weighted by how often each move is played). On your turn there is
+// ONE move to learn per position: the engine's best, or the most-played master move among the moves
+// within 0.3 pawns of it. It is saved (ot.trainBook) so you always drill the same answer.
+// New positions show the move with an arrow; positions you've seen must come from memory.
+const trainEngine = new Map(); // fen -> top moves with san
+let miniBoards = [];
+const famById = (id) => FAMILIES.find((f) => f.id === id);
+const progKey = (f, side, vi) => `${f.id}|${side}|${vi}`;
+const famProg = (f, side) => {
+  const all = [-1, ...f.vars.map((_, i) => i)].map((i) => trainProg[progKey(f, side, i)]).filter(Boolean);
+  return { runs: all.reduce((a, p) => a + p.runs, 0), clean: all.reduce((a, p) => a + p.clean, 0), vars: all.filter((p) => p.clean > 0).length };
+};
+const missesFor = (f, side) => trainMiss.filter((m) => (!f || m.fam === f.id) && (!side || m.side === side));
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function startTrain(f, side, vi, opts = {}) {
+  const gen = ++busy; preview = null;
+  hideWarning(); cg.setAutoShapes([]);
+  const v = vi >= 0 ? f.vars[vi] : null;
+  userColor = side; game = new Chess(); moveNotes = [];
+  // a mistake drill replays the moves to the position, then makes you find the move you missed
+  const prefix = opts.moves ? [...opts.moves, opts.san] : (v ? v.moves : f.moves).split(' ');
+  tr = {
+    f, side, vi, name: opts.name || (v ? v.name : 'Random'), prefix, gen, results: [], book: null, thinking: false,
+    showArrow: false, wrongHere: 0, hinted: false, msg: null, done: false, end: null, opp: null, drill: opts.moves ? opts : null,
+    limit: opts.moves ? prefix.length + 7 : Math.max(S.trainMoves * 2, prefix.length + 2),
+  };
+  if (opts.moves) for (const m of opts.moves) playMove(m, 'book');
+  S.mode = 'openings';
+  syncTrain(); renderAll(); window.scrollTo(0, 0);
+  trainContinue();
+}
+
+function syncTrain() {
+  syncBoard();
+  const T = tr; if (!T) return;
+  if (T.done || !T.book || sideOf(game.fen()) !== userColor) cg.set({ movable: { color: undefined, dests: new Map() } });
+  drawTrainArrows();
+}
+function drawTrainArrows() {
+  const T = tr; if (!T || T.done || !T.book || sideOf(game.fen()) !== userColor) { cg.setAutoShapes([]); return; }
+  const shapes = [];
+  if (T.showArrow) { const m = new Chess(game.fen()).move(T.book.san); shapes.push({ orig: m.from, dest: m.to, brush: 'green' }); }
+  cg.setAutoShapes(shapes);
+}
+const stale = (T) => tr !== T || T.gen !== busy || T.done;
+
+async function trainContinue() {
+  const T = tr; if (!T || T.done) return;
+  const ply = game.history().length;
+  if (game.isCheckmate()) return trainEnd('Checkmate!');
+  if (game.isGameOver()) return trainEnd('Game over.');
+  if (ply >= T.limit) return trainEnd(T.drill ? 'Drill complete.' : `You reached move ${Math.ceil(T.limit / 2)}.`);
+  if (sideOf(game.fen()) !== userColor) {
+    T.book = null; syncTrain();
+    let san = ply < T.prefix.length ? T.prefix[ply] : null;
+    let info = san ? 'variation move' : null;
+    const t0 = Date.now();
+    if (!san) {
+      const pick = await trainOpponentPick(game.fen());
+      if (stale(T)) return;
+      if (!pick) return trainEnd('Out of book: players rarely reach this position, so you know this line.');
+      san = pick.san; info = pick.info;
+    }
+    await wait(Math.max(0, (ply === 0 ? 600 : 450) - (Date.now() - t0)));
+    if (stale(T)) return;
+    if (!playMove(san, 'book')) return trainEnd('Could not play ' + san);
+    T.opp = { san, info };
+    syncTrain(); renderAll(); trainContinue();
+    return;
+  }
+  // your move
+  T.wrongHere = 0; T.hinted = false; T.showArrow = false; T.book = null;
+  const fen = game.fen();
+  if (ply < T.prefix.length) {
+    T.book = { san: new Chess(fen).move(T.prefix[ply]).san, why: 'variation' };
+    loadTrainEngine(fen).then((top) => { if (tr === T && T.book && game.fen() === fen) T.book.top = top; });
+  } else {
+    T.thinking = true; renderAll();
+    T.book = await bookMove(fen);
+    if (tr !== T || T.gen !== busy) return;
+    T.thinking = false;
+    if (!T.book) return trainEnd('The engine couldn’t analyse this position.');
+  }
+  T.showArrow = !(`${userColor}|${fenKey(fen)}|${T.book.san}` in trainSeen) && !(T.drill && ply === T.prefix.length - 1);
+  T.isNew = T.showArrow;
+  syncTrain(); renderAll();
+}
+
+async function loadTrainEngine(fen, depth = 15) {
+  if (trainEngine.has(fen)) return trainEngine.get(fen);
+  const top = (await engine.topMoves(fen, { depth, n: 4 }).catch(() => [])).map((t) => ({ ...t, san: sanOf(fen, t.uci) }));
+  if (top.length) trainEngine.set(fen, top);
+  return top;
+}
+
+// The one move you learn for this position (cached so it never changes under you).
+async function bookMove(fen) {
+  const k = `${userColor}|${fenKey(fen)}`;
+  if (trainBook[k]) {
+    const b = { ...trainBook[k] };
+    loadTrainEngine(fen).then((top) => { if (tr?.book && tr.book.san === b.san && game.fen() === fen) tr.book.top = top; });
+    return b;
+  }
+  const top = await loadTrainEngine(fen);
+  if (!top.length) return null;
+  const s = sideOf(fen) === 'white' ? 1 : -1;
+  const near = top.filter((t) => (top[0].cp - t.cp) * s <= 30);
+  let stats = null;
+  for (const src of ['masters', 'lichess']) { try { stats = await getStats(src, fen); if (stats.total) break; } catch { break; } }
+  const games = (san) => stats?.moves.find((m) => m.san === san)?.n || 0;
+  let pick = top[0];
+  if (stats) for (const t of near) if (games(t.san) > games(pick.san)) pick = t;
+  const g = games(pick.san);
+  const entry = {
+    san: pick.san, cp: pick.cp,
+    why: pick === top[0] ? (g ? 'engine' : 'engine-only') : 'theory',
+    games: g, share: stats?.total ? Math.round((g / stats.total) * 100) : null, src: stats?.source || null,
+  };
+  trainBook[k] = entry; store.set('trainBook', trainBook);
+  return { ...entry, top };
+}
+
+async function trainOpponentPick(fen) {
+  const T = tr;
+  for (const src of ['lichess', 'masters']) {
+    try {
+      const st = await getStats(src, fen);
+      if (src === 'lichess' && st.total < 20) return null;
+      if (!st.total) continue;
+      let cands = st.moves.filter((m) => m.n >= st.total * 0.05);
+      if (S.trainOpp === 'top') cands = cands.slice(0, 1);
+      const m = pickWeighted({ source: src, total: st.total, moves: cands });
+      if (!m) continue;
+      return { san: m.san, info: `${Math.round((m.n / st.total) * 100)}% of ${src === 'lichess' ? 'Lichess players' : 'masters'}` };
+    } catch (e) { if (T) T.noData = e.kind === 'auth' ? 'token' : 'net'; break; }
+  }
+  // no explorer data: the engine plays one of its good moves
+  const top = await loadTrainEngine(fen, 12);
+  if (!top.length) return null;
+  const s = sideOf(fen) === 'white' ? 1 : -1;
+  const ok = top.filter((t) => (top[0].cp - t.cp) * s <= 60).slice(0, S.trainOpp === 'top' ? 1 : 3);
+  const w = [4, 2, 1];
+  let r = Math.random() * ok.reduce((a, _, i) => a + w[i], 0);
+  for (let i = 0; i < ok.length; i++) { r -= w[i]; if (r <= 0) return { san: ok[i].san, info: 'engine choice' }; }
+  return { san: ok[0].san, info: 'engine choice' };
+}
+
+function trainUserMove(orig, dest) {
+  const T = tr;
+  if (!T || T.done || !T.book || sideOf(game.fen()) !== userColor) { syncTrain(); return; }
+  const fen = game.fen();
+  const piece = game.get(orig);
+  const promo = piece && piece.type === 'p' && (dest[1] === '8' || dest[1] === '1') ? 'q' : undefined;
+  const exp = new Chess(fen).move(T.book.san);
+  const isRight = (exp.from === orig && exp.to === dest) || (exp.san.startsWith('O-O-O') && orig === exp.from && (dest === 'a1' || dest === 'a8')) || (exp.san.startsWith('O-O') && !exp.san.startsWith('O-O-O') && orig === exp.from && (dest === 'h1' || dest === 'h8'));
+  if (isRight) {
+    const status = T.isNew ? 'new' : T.wrongHere || T.hinted ? 'miss' : 'ok';
+    T.results.push({ ply: game.history().length, san: exp.san, status, why: T.book.why });
+    const sk = `${userColor}|${fenKey(fen)}|${exp.san}`;
+    trainSeen[sk] = status === 'ok' ? (trainSeen[sk] || 0) + 1 : trainSeen[sk] || 0; store.set('trainSeen', trainSeen);
+    if (status === 'ok') { const n = trainMiss.length; trainMiss = trainMiss.filter((m) => !(m.side === userColor && m.fen === fenKey(fen))); if (trainMiss.length !== n) store.set('trainMiss', trainMiss); }
+    if (status === 'miss') addMiss(T, fen, exp.san);
+    T.msg = { kind: status === 'miss' ? 'info' : 'good', text: `✓ ${exp.san}${whyText(T.book)}` };
+    playMove(exp.san, 'user'); T.book = null;
+    syncTrain(); renderAll(); trainContinue();
+    return;
+  }
+  let tried = null;
+  try { tried = new Chess(fen).move({ from: orig, to: dest, promotion: promo }); } catch {}
+  const top = T.book.top || trainEngine.get(fen) || [];
+  const s = userColor === 'white' ? 1 : -1;
+  const alt = tried && top.find((t) => t.uci === uciOf(tried) && (top[0].cp - t.cp) * s <= 25);
+  if (alt) {
+    T.msg = { kind: 'info', text: `${tried.san} is just as good, but your repertoire move here is ${T.book.san} (green arrow). Play it to keep the line consistent.` };
+    T.showArrow = true;
+  } else {
+    T.wrongHere++;
+    const loss = tried && top.length ? top.find((t) => t.uci === uciOf(tried)) : null;
+    T.msg = { kind: 'bad', text: `${tried ? tried.san : 'That'} isn’t the move.` + (loss ? ` (${((top[0].cp - loss.cp) * s / 100).toFixed(1)} pawns worse)` : '') + (T.wrongHere >= 2 ? ` Play ${T.book.san} (arrow).` : ' Try again.') };
+    if (T.wrongHere >= 2) T.showArrow = true;
+    tick(true);
+  }
+  setTimeout(() => { if (tr === T) syncTrain(); }, 250);
+  renderAll();
+}
+function whyText(b) {
+  if (b.why === 'variation') return ' — the move that defines this variation.';
+  const share = b.share !== null && b.share !== undefined && b.games ? `, ${b.share}% of ${b.src === 'masters' ? 'master' : 'Lichess'} games` : '';
+  if (b.why === 'theory') return ` — main theory${share}, and the engine agrees it’s as good as anything.`;
+  if (b.why === 'engine') return ` — the engine’s top move${share}.`;
+  return ' — the engine’s top move.';
+}
+function addMiss(T, fen, san) {
+  const k = fenKey(fen);
+  trainMiss = trainMiss.filter((m) => !(m.side === userColor && m.fen === k));
+  trainMiss.unshift({ fam: T.f.id, side: userColor, fen: k, moves: [...game.history()], san, t: Date.now() });
+  trainMiss = trainMiss.slice(0, 200);
+  store.set('trainMiss', trainMiss);
+}
+function trainHint() {
+  const T = tr; if (!T || T.done || !T.book) return;
+  T.hinted = true; T.showArrow = true; T.msg = { kind: 'info', text: `Hint: ${T.book.san}. This one goes on your review list.` };
+  drawTrainArrows(); renderAll();
+}
+function trainEnd(reason) {
+  const T = tr; if (!T || T.done) return;
+  T.done = true; T.end = reason; T.thinking = false; T.book = null;
+  const tested = T.results.filter((r) => r.status !== 'new');
+  const misses = T.results.filter((r) => r.status === 'miss').length;
+  const k = progKey(T.f, T.side, T.drill ? -2 : T.vi);
+  const p = (trainProg[k] ||= { runs: 0, clean: 0, best: 0 });
+  p.runs++; p.last = Date.now();
+  if (tested.length && !misses) p.clean++;
+  p.best = Math.max(p.best || 0, T.results.length);
+  store.set('trainProg', trainProg);
+  if (tested.length >= 3 && !misses) celebrate(false);
+  syncTrain(); renderAll();
+}
+
+function renderTrainer() {
+  const T = tr; const box = $('#openingsPanel');
+  box.innerHTML = '';
+  const yourTurn = !T.done && sideOf(game.fen()) === userColor;
+  setStatusText(T.done ? 'Line finished' : T.thinking ? 'Finding your best move…' : yourTurn ? (T.showArrow && T.isNew ? 'New position: learn the arrow move' : 'Your move: from memory') : 'Opponent is moving…', yourTurn ? 'you' : '');
+  const card = el('div', { class: 'card' },
+    el('button', { class: 'back', onclick: () => { tr = null; opView.fam = T.f.id; opView.side = T.side; busy++; game = new Chess(); moveNotes = []; syncBoard(); renderAll(); } }, '← ' + T.f.name),
+    el('div', { class: 'lhead' }, el('span', { class: 'kind ' + (T.drill ? 'practice' : 'learn') }, T.drill ? 'Mistake drill' : 'Training'), el('b', {}, `${T.name} · you’re ${T.side}`)),
+    el('div', { class: 'pbar thin' }, el('span', { style: `width:${Math.min(100, (game.history().length / T.limit) * 100)}%` })));
+  if (T.opp && !T.done) card.append(el('div', { class: 'muted' }, `Opponent played ${T.opp.san}` + (T.opp.info ? ` (${T.opp.info})` : '')));
+  if (T.noData && !T.done) card.append(el('div', { class: 'muted' }, T.noData === 'token' ? 'No Lichess data (add your Lichess token in Settings), so the engine picks the opponent’s moves.' : 'Lichess is unreachable, so the engine picks the opponent’s moves.'));
+  if (T.thinking) card.append(el('div', { class: 'lmsg info' }, 'New position: Stockfish and the masters database are picking your move. It is saved so you always learn the same one.'));
+  if (T.msg && !T.done) card.append(el('div', { class: 'lmsg ' + T.msg.kind }, T.msg.text));
+  if (yourTurn && T.book && T.isNew && T.showArrow && !T.msg?.kind?.match(/bad|info/)) card.append(el('div', { class: 'lmsg info' }, `New move to learn: ${T.book.san}${whyText(T.book)}`));
+  if (T.done) {
+    const tested = T.results.filter((r) => r.status !== 'new');
+    const ok = tested.filter((r) => r.status === 'ok').length;
+    const learned = T.results.length - tested.length;
+    card.append(el('div', { class: 'lmsg ' + (tested.length && ok === tested.length ? 'good' : 'info') }, T.end + ' ' +
+      (tested.length ? `${ok}/${tested.length} from memory.` : '') + (learned ? ` ${learned} new move${learned > 1 ? 's' : ''} learned.` : '')));
+    card.append(el('div', { class: 'tres' }, ...T.results.map((r) => el('span', { class: 'tchip ' + r.status, title: r.status === 'new' ? 'New move (shown with an arrow)' : r.status === 'ok' ? 'From memory' : 'Missed' },
+      `${plyLabel(r.ply, r.san)} ${r.status === 'ok' ? '✓' : r.status === 'miss' ? '✗' : '★'}`))));
+    const nextVi = T.vi >= 0 && T.vi < T.f.vars.length - 1 ? T.vi + 1 : null;
+    card.append(el('div', { class: 'row gap' },
+      T.drill ? el('button', { class: 'btn primary', onclick: () => drillMistakes(T.f, T.side) }, missesFor(null, T.side).length ? 'Next missed position' : 'Done') : el('button', { class: 'btn primary', onclick: () => startTrain(T.f, T.side, T.vi) }, 'Again'),
+      T.vi !== -1 && !T.drill ? el('button', { class: 'btn', onclick: () => startTrain(T.f, T.side, -1) }, 'Random') : null,
+      nextVi !== null && !T.drill ? el('button', { class: 'btn', onclick: () => startTrain(T.f, T.side, nextVi) }, 'Next: ' + T.f.vars[nextVi].name) : null,
+      !T.drill && missesFor(null, T.side).length ? el('button', { class: 'btn', onclick: () => drillMistakes(T.f, T.side) }, `Review mistakes (${missesFor(T.f, T.side).length || missesFor(null, T.side).length})`) : null,
+      el('button', { class: 'btn ghost', onclick: () => playOn(game.history(), T.side, `${T.f.name}: ${T.name}`), title: 'Keep playing from here in Play mode' }, 'Play on from here')));
+  } else {
+    card.append(el('div', { class: 'row gap' },
+      yourTurn && T.book ? el('button', { class: 'btn small', onclick: trainHint }, 'Hint') : null,
+      el('button', { class: 'btn small ghost', onclick: () => startTrain(T.f, T.side, T.vi, T.drill || {}) }, 'Restart'),
+      el('button', { class: 'btn small ghost', onclick: () => trainEnd('Stopped.') }, 'Finish')));
+  }
+  box.append(card);
+}
+
+function drillMistakes(f, side) {
+  const list = missesFor(f, side).length ? missesFor(f, side) : missesFor(null, side);
+  if (!list.length) { tr = null; opView.fam = f?.id || null; opView.side = side; renderAll(); toast('No missed positions left. Nice!', 'info'); return; }
+  const m = list[Math.floor(Math.random() * Math.min(list.length, 5))];
+  const fam = famById(m.fam) || f;
+  // replay up to the position, ending on your turn
+  startTrain(fam, m.side, -2, { moves: m.moves, san: m.san, name: 'Your missed positions' });
+}
+
+// ----- Openings page: grid / list of families, then variations -----
+function renderOpenings() {
+  const box = $('#openingsPanel');
+  for (const b of miniBoards) { try { b.destroy(); } catch {} }
+  miniBoards = [];
+  box.innerHTML = '';
+  if (opView.fam) return renderFamily(box, famById(opView.fam));
+  const head = el('div', { class: 'card span2 opfilters' },
+    el('h2', { class: 'otitle' }, 'Train openings'),
+    el('div', { class: 'muted' }, 'Pick an opening, a variation (or Random) and a colour. Your opponent plays the moves real players play most; you learn one best move per position until it sticks.'));
+  const search = el('input', { type: 'search', class: 'binput', placeholder: 'Search openings or variations…', 'aria-label': 'Search openings' });
+  search.value = opView.q;
+  const grid = el('div', { class: opView.layout === 'grid' ? 'famgrid' : 'famlist' });
+  search.addEventListener('input', (e) => { opView.q = e.target.value; fillFamilies(grid); });
+  head.append(search,
+    el('div', { class: 'row gap opbar' },
+      el('div', { class: 'chips' }, ...[['all', 'All'], ...GROUPS.map((g) => [g.key, g.label])].map(([k, t]) =>
+        el('button', { class: opView.group === k ? 'on' : '', onclick: () => { opView.group = k; renderOpenings(); } }, t))),
+      el('div', { class: 'seg3 small', role: 'group', 'aria-label': 'Layout' }, ...[['grid', 'Grid'], ['list', 'List']].map(([k, t]) =>
+        el('button', { class: opView.layout === k ? 'on' : '', onclick: () => { opView.layout = k; store.set('opLayout', k); renderOpenings(); } }, t)))),
+    trainSettingsRow());
+  const nMiss = trainMiss.length;
+  if (nMiss) head.append(el('div', { class: 'row gap' },
+    el('button', { class: 'btn small', onclick: () => drillMistakes(null, trainMiss[0].side) }, `Review my missed positions (${nMiss})`)));
+  box.append(head);
+  box.append(el('div', { class: 'span2' }, grid));
+  fillFamilies(grid);
+  const cat = el('details', { class: 'card span2 dguide' }, el('summary', {}, el('span', { class: 'label' }, 'Browse all openings by style')));
+  if (opView.catalogOpen) cat.setAttribute('open', '');
+  cat.addEventListener('toggle', () => { opView.catalogOpen = cat.open; });
+  const catBox = el('div', { class: 'ovgrid' });
+  renderCatalog(catBox);
+  cat.append(catBox);
+  box.append(cat);
+}
+function trainSettingsRow() {
+  return el('div', { class: 'row gap tset' },
+    el('label', { class: 'muted' }, 'Train until move ',
+      el('select', { class: 'tselect', onchange: (e) => { S.trainMoves = +e.target.value; saveSettings(); } },
+        ...[6, 8, 10, 12, 15, 20].map((n) => { const o = el('option', { value: n }, n); if (n === S.trainMoves) o.selected = true; return o; }))),
+    el('label', { class: 'muted' }, 'Opponent plays ',
+      el('select', { class: 'tselect', onchange: (e) => { S.trainOpp = e.target.value; saveSettings(); } },
+        ...[['mix', 'popular moves (mixed)'], ['top', 'only the most popular']].map(([v, t]) => { const o = el('option', { value: v }, t); if (v === S.trainOpp) o.selected = true; return o; }))));
+}
+function famMatches(f) {
+  if (opView.group !== 'all' && f.group !== opView.group) return false;
+  const q = opView.q.trim().toLowerCase();
+  return !q || f.name.toLowerCase().includes(q) || f.vars.some((v) => v.name.toLowerCase().includes(q)) || pgnText(f.moves).toLowerCase().includes(q);
+}
+function fillFamilies(grid) {
+  for (const b of miniBoards) { try { b.destroy(); } catch {} }
+  miniBoards = [];
+  grid.innerHTML = '';
+  const hits = FAMILIES.filter(famMatches);
+  if (!hits.length) { grid.append(el('div', { class: 'muted' }, 'No openings match.')); return; }
+  const pending = [];
+  for (const f of hits) {
+    const pw = famProg(f, 'white'), pb = famProg(f, 'black');
+    const prog = pw.runs || pb.runs ? `${pw.vars + pb.vars} variation${pw.vars + pb.vars === 1 ? '' : 's'} clean` : 'Not trained yet';
+    const open = () => { opView.fam = f.id; opView.side = f.side; renderOpenings(); window.scrollTo(0, 0); };
+    if (opView.layout === 'grid') {
+      const mb = el('div', { class: 'minib brown cburnett' });
+      pending.push([mb, f]);
+      grid.append(el('button', { class: 'famcard', onclick: open },
+        el('div', { class: 'minibwrap' }, mb),
+        el('b', {}, f.name),
+        el('small', { class: 'mono' }, pgnText(f.moves)),
+        el('small', {}, `${f.vars.length} variations + Random · ${prog}`)));
+    } else {
+      grid.append(el('button', { class: 'famrow', onclick: open },
+        el('div', {}, el('b', {}, f.name), el('small', { class: 'mono' }, ' ' + pgnText(f.moves))),
+        el('small', {}, `${f.vars.length} variations · ${prog}`)));
+    }
+  }
+  requestAnimationFrame(() => {
+    for (const [mb, f] of pending) {
+      if (!mb.isConnected) continue;
+      const c = new Chess(); for (const m of f.moves.split(' ')) c.move(m);
+      const last = c.history({ verbose: true }).pop();
+      miniBoards.push(Chessground(mb, { fen: c.fen(), orientation: f.side, viewOnly: true, coordinates: false, lastMove: last ? [last.from, last.to] : undefined, drawable: { enabled: false } }));
+    }
+  });
+}
+function renderFamily(box, f) {
+  const side = opView.side || f.side;
+  const nm = f.name.replace(/ (Game|Opening|System)$/, ''), col = side === 'white' ? 'White' : 'Black';
+  const you = side === f.side ? `You play the ${nm} as ${col}.` : `You face the ${nm} as ${col}.`;
+  const guide = side === 'white' ? WHITE_DEFENSES.find((d) => f.moves.startsWith(d.moves)) : null;
+  const misses = missesFor(f, side);
+  const head = el('div', { class: 'card span2' },
+    el('button', { class: 'back', onclick: () => { opView.fam = null; renderOpenings(); } }, '← All openings'),
+    el('h2', { class: 'otitle' }, f.name),
+    el('div', { class: 'mono muted' }, pgnText(f.moves)),
+    el('p', { class: 'opblurb' }, f.blurb),
+    el('div', { class: 'row gap' }, el('span', { class: 'label' }, 'Train as'),
+      el('div', { class: 'seg3', role: 'group', 'aria-label': 'Your colour' }, ...['white', 'black'].map((c) =>
+        el('button', { class: side === c ? 'on' : '', onclick: () => { opView.side = c; renderOpenings(); } }, c === 'white' ? 'White' : 'Black')))),
+    el('div', { class: 'muted' }, you),
+    guide ? el('p', { class: 'note' }, guide.text) : null,
+    trainSettingsRow(),
+    misses.length ? el('div', { class: 'row gap' }, el('button', { class: 'btn small', onclick: () => drillMistakes(f, side) }, `Review my missed positions here (${misses.length})`)) : null);
+  box.append(head);
+  const list = el('div', { class: 'card span2' }, el('div', { class: 'label' }, 'Variations'));
+  const row = (vi, name, moves, sub, primary) => {
+    const p = trainProg[progKey(f, side, vi)];
+    const v = vi >= 0 ? f.vars[vi] : null;
+    const course = v?.course && courseById(v.course)?.side === side ? courseById(v.course) : null;
+    return el('div', { class: 'varrow' + (primary ? ' rand' : '') },
+      el('button', { class: 'varmain', onclick: () => startTrain(f, side, vi) },
+        el('div', { class: 'otop' }, el('b', {}, name), p ? el('span', { class: 'tag' + (p.clean ? '' : ' mine') }, p.clean ? `✓ ${p.clean} clean` : `${p.runs} run${p.runs > 1 ? 's' : ''}`) : null),
+        el('small', { class: 'mono' }, sub || pgnText(moves))),
+      course ? el('button', { class: 'btn small ghost', onclick: () => learnCourse(course.id), title: 'Guided course with notes' }, 'Course') : null);
+  };
+  list.append(row(-1, '🎲 Random', f.moves, 'Starts from ' + pgnText(f.moves) + ' — the opponent picks the most popular moves', true));
+  f.vars.forEach((v, i) => list.append(row(i, v.name, v.moves)));
+  box.append(list);
 }
 
 // ---------- wire up ----------
